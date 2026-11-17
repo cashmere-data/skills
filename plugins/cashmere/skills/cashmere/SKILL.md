@@ -79,21 +79,34 @@ the docs disagree, the docs win.
     and its reads are metered against the organization's credits.
   - **Why the skill needs one.** Every API call carries it. Exploring
     through the MCP connector needs no key (see below).
-  - **How to get one**, depending on where they are:
-    - No Cashmere account: sign up at `https://cashmere.io/accounts/signup`.
-      New accounts get free starter credits, and the onboarding that follows
-      signup offers collections that are free to license, then creates a
-      first key.
-    - An account with nothing licensed yet:
-      `https://cashmere.io/discover` lists the collections they can
-      license. Some are free and granted at once, and others wait for the
-      publisher's approval. Then create a key.
-    - Otherwise: `https://cashmere.io/settings/api-keys`.
+  - **Where they stand:** with no Cashmere account, they sign up at
+    `https://cashmere.io/accounts/signup`. New accounts get free starter
+    credits, and the onboarding after signup offers collections that are
+    free to license. With an account but nothing licensed,
+    `https://cashmere.io/discover` lists collections they can license. Some
+    are free and granted at once, and others wait for the publisher's
+    approval.
 
-  You cannot create the key for them, and they should never paste it into
-  the chat. Then wait.
-- **Where the key goes.** Pick one place for the user and give them its
-  exact full path:
+  They should never paste a key into the chat.
+- **Get the key with `scripts/cashmere-api login`.** Offer this first. It
+  takes two steps:
+  1. Run `scripts/cashmere-api login`. Add `--write` when the work needs a
+     Read & Write key. It prints a URL and a short code, and exits at once.
+     Show the user both. Ask them to open the URL, sign in or sign up,
+     check that the page shows the same code, choose the collections the
+     key may read, and approve.
+  2. Run `scripts/cashmere-api login --wait`. It waits up to about 100
+     seconds for the approval and saves the key to the key file. Exit
+     status 4 means the user hasn't approved yet: run it again.
+
+  The key goes straight from Cashmere into the file. It never appears in
+  the output. If a key file already exists, `login` refuses; ask the user
+  before running it with `--replace`. Add `--mcp` to step 1 to also
+  register the MCP server with Claude Code using the new key.
+- **Otherwise, the user saves a key by hand.** Use this when `login` fails
+  or the user prefers it. They create a key at
+  `https://cashmere.io/settings/api-keys`. You cannot create it for them.
+  Pick one place for it and give them its exact full path:
   - **Most people: the key file.** Create it empty, readable only by the
     user: `mkdir -p ~/.config/cashmere && touch ~/.config/cashmere/api-key && chmod 600 ~/.config/cashmere/api-key`
     (on Windows, `%APPDATA%\cashmere\api-key`). Ask them to paste the key
