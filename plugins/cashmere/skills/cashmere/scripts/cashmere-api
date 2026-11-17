@@ -11,9 +11,317 @@
 # ~/.config) or %APPDATA%, at cashmere/api-key. Base URL: $CASHMERE_API_BASE,
 # default https://cashmere.io/api/v2. The body goes to stdout, "HTTP <code>" to
 # stderr, and the exit status is non-zero on an HTTP error.
+#
+# Login: get a key by approving this device in the browser, in two steps.
+#   cashmere-api login [--write] [--replace] [--mcp]
+#       Starts a login and exits at once, printing the URL to open and the
+#       code to check there. --write asks for a read-write key (default
+#       read-only). --replace allows overwriting an existing key file.
+#       --mcp also registers the Cashmere MCP server with Claude Code
+#       ($CASHMERE_MCP_URL, default https://mcp.cashmere.io) once approved.
+#   cashmere-api login --wait [--mcp]
+#       Waits up to about 100 seconds for the approval, then saves the key
+#       to the key file (mode 600). Exits 4 if still waiting; run it again.
+# The key is never printed.
 set -eu
 
 base="${CASHMERE_API_BASE:-https://cashmere.io/api/v2}"
+
+# set_cfgdir: where login saves the key, and where the "no key" message
+# points. Resolved only when needed: a request with CASHMERE_API_KEY set
+# must not depend on HOME.
+set_cfgdir() {
+	if [ -n "${APPDATA:-}" ]; then
+		cfgdir="$APPDATA/cashmere"
+	else
+		cfgdir="${XDG_CONFIG_HOME:-$HOME/.config}/cashmere"
+	fi
+}
+
+# ---- login: OAuth 2.0 device authorization grant (RFC 8628) ----
+# The key arrives as the access_token. It is kept in shell variables and
+# only ever reaches the key file (via printf, a builtin) or curl's stdin.
+
+login_client=cashmere-skill
+login_wait_max=100
+
+die() {
+	printf 'cashmere-api: %s\n' "$*" >&2
+	exit 1
+}
+
+# json_str NAME JSON / json_num NAME JSON: pull one top-level field out of a
+# flat JSON object. The values we need contain no escaped quotes.
+json_str() {
+	printf '%s' "$2" | tr -d '\r\n' |
+		sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
+		sed 's#\\/#/#g'
+}
+json_num() {
+	printf '%s' "$2" | tr -d '\r\n' |
+		sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+}
+
+nl='
+'
+# post_form URL [curl args...]: POST, setting $code and $body. curl's stdin
+# is $post_stdin, for a "name@-" form field kept out of curl's argv. The
+# whole request is bounded by $post_max seconds (default 30). -q skips the
+# user's .curlrc, so no configured trace or verbose output can echo the
+# token response.
+post_form() {
+	_url=$1
+	shift
+	if ! _resp=$(printf '%s' "${post_stdin:-}" |
+		curl -q -sS --max-time "${post_max:-30}" -X POST \
+			-w "$nl%{http_code}" "$@" "$_url"); then
+		die "could not reach $_url"
+	fi
+	code=${_resp##*"$nl"}
+	body=${_resp%"$nl"*}
+}
+
+# Print "error: description" from an OAuth error body, never the raw body.
+oauth_error() {
+	_e=$(json_str error "$body")
+	_d=$(json_str error_description "$body")
+	printf '%s%s' "${_e:-HTTP $code}" "${_d:+: $_d}"
+}
+
+env_key_note() {
+	if [ -n "${CASHMERE_API_KEY:-}" ]; then
+		echo "cashmere-api: note: CASHMERE_API_KEY is set and overrides the key file; unset it to use the new key." >&2
+	fi
+}
+
+state_get() {
+	sed -n "s/^$1=//p" "$state" | head -n 1
+}
+
+# write_state: atomically (re)write the pending-login file, mode 600.
+write_state() {
+	_tmp=$(mktemp "$cfgdir/.login-pending.XXXXXX")
+	printf 'device_code=%s\ninterval=%s\nexpires_at=%s\nnext_poll=%s\nsite=%s\nbase=%s\nscope=%s\nmcp=%s\n' \
+		"$device_code" "$interval" "$expires_at" "$next_poll" "$site" "$base" \
+		"$scope" "$mcp" >"$_tmp"
+	mv -f "$_tmp" "$state"
+}
+
+# A newer "cashmere-api login" may have replaced the state file while this
+# --wait was polling; only touch the file if it is still this login's.
+state_ours() {
+	[ -s "$state" ] && [ "$(state_get device_code)" = "$device_code" ]
+}
+drop_state() {
+	if state_ours; then rm -f "$state"; fi
+}
+update_state() {
+	if state_ours; then write_state; fi
+}
+
+scope_desc() {
+	case $1 in
+	*write*) echo read-write ;;
+	*) echo read-only ;;
+	esac
+}
+
+login_start() {
+	if [ -s "$keyfile" ] && [ "$replace" != 1 ]; then
+		cat >&2 <<EOM
+cashmere-api: a Cashmere API key is already saved in $keyfile.
+To replace it, run: cashmere-api login --replace
+The existing key keeps working until you revoke it at $site/settings/api-keys
+EOM
+		exit 1
+	fi
+	post_form "$site/o/device-authorization/" \
+		--data-urlencode "client_id=$login_client" \
+		--data-urlencode "scope=$scope"
+	case $code in
+	200) ;;
+	429) die "too many login attempts; wait a few minutes and run \"cashmere-api login\" again." ;;
+	*) die "could not start login: $(oauth_error)" ;;
+	esac
+	device_code=$(json_str device_code "$body")
+	user_code=$(json_str user_code "$body")
+	vuri=$(json_str verification_uri_complete "$body")
+	[ -n "$vuri" ] || vuri=$(json_str verification_uri "$body")
+	expires_in=$(json_num expires_in "$body")
+	interval=$(json_num interval "$body")
+	if [ -z "$device_code" ] || [ -z "$user_code" ] || [ -z "$vuri" ]; then
+		die "unexpected response from $site/o/device-authorization/"
+	fi
+	interval=${interval:-5}
+	now=$(date +%s)
+	expires_at=$((now + ${expires_in:-600}))
+	next_poll=$((now + interval))
+	write_state
+	cat <<EOM
+To connect this agent to Cashmere, open this URL in your browser:
+
+  $vuri
+
+and check that it shows the code: $user_code
+
+This requests a $(scope_desc "$scope") API key. After approving, run:
+
+  cashmere-api login --wait
+EOM
+}
+
+# save_key: write $key to $keyfile atomically, mode 600.
+save_key() {
+	_tmp=$(mktemp "${keyfile%/*}/.api-key.XXXXXX")
+	printf '%s\n' "$key" >"$_tmp"
+	mv -f "$_tmp" "$keyfile"
+}
+
+register_mcp() {
+	mcp_url="${CASHMERE_MCP_URL:-https://mcp.cashmere.io}"
+	if ! command -v claude >/dev/null 2>&1; then
+		echo "Could not register the MCP server: the claude command is not on PATH. To do it yourself, run:"
+		echo "  claude mcp add --transport http -s user cashmere $mcp_url --header \"Authorization: Bearer <your API key>\""
+		return
+	fi
+	if claude mcp add --transport http -s user cashmere "$mcp_url" \
+		--header "Authorization: Bearer $key" >/dev/null 2>&1; then
+		echo "Registered the Cashmere MCP server with Claude Code (user scope). Restart Claude Code to use it."
+	else
+		echo "Could not register the Cashmere MCP server with Claude Code (maybe one named \"cashmere\" already exists)."
+		_w=
+		[ "$scope" = read ] || _w=' --write'
+		echo "To replace it, run: claude mcp remove cashmere -s user"
+		echo "then: cashmere-api login --replace --mcp$_w"
+		echo "(that makes a new key; revoke the old one at $site/settings/api-keys)"
+	fi
+}
+
+login_wait() {
+	[ -s "$state" ] || die 'no login in progress; run "cashmere-api login" first.'
+	device_code=$(state_get device_code)
+	interval=$(state_get interval)
+	expires_at=$(state_get expires_at)
+	next_poll=$(state_get next_poll)
+	site=$(state_get site)
+	# Verify against the API base the key was issued for, not whatever
+	# CASHMERE_API_BASE is now.
+	sbase=$(state_get base)
+	[ -n "$sbase" ] && base=$sbase
+	scope=$(state_get scope)
+	[ "$(state_get mcp)" = 1 ] && mcp=1
+	[ -n "$device_code" ] && [ -n "$site" ] || {
+		rm -f "$state"
+		die 'the pending login is unreadable; run "cashmere-api login" again.'
+	}
+	case $interval in '' | *[!0-9]*) interval=5 ;; esac
+	case $expires_at in '' | *[!0-9]*) expires_at=0 ;; esac
+	case $next_poll in '' | *[!0-9]*) next_poll=0 ;; esac
+	deadline=$(($(date +%s) + login_wait_max))
+	while :; do
+		now=$(date +%s)
+		if [ "$now" -ge "$expires_at" ]; then
+			drop_state
+			die 'the login code expired; run "cashmere-api login" again.'
+		fi
+		# next_poll is persisted, so time spent between invocations counts
+		# toward the interval.
+		if [ "$next_poll" -gt "$deadline" ]; then
+			update_state
+			echo 'Still waiting for approval; run "cashmere-api login --wait" again.'
+			exit 4
+		fi
+		if [ "$next_poll" -gt "$now" ]; then
+			sleep $((next_poll - now))
+		fi
+		# Bound the request by what is left of this invocation's budget.
+		post_max=$((deadline - $(date +%s)))
+		[ "$post_max" -ge 10 ] || post_max=10
+		post_stdin=$device_code post_form "$site/o/token/" \
+				--data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
+				--data-urlencode "client_id=$login_client" \
+				--data-urlencode "device_code@-"
+		[ "$code" = 200 ] && break
+		case $(json_str error "$body") in
+		authorization_pending)
+			next_poll=$(($(date +%s) + interval))
+			;;
+		slow_down)
+			interval=$((interval + 5))
+			next_poll=$(($(date +%s) + interval))
+			update_state
+			;;
+		access_denied)
+			drop_state
+			die "the login was denied in the browser; no key was saved."
+			;;
+		expired_token)
+			drop_state
+			die 'the login code expired or was already used; run "cashmere-api login" again.'
+			;;
+		*) die "login failed: $(oauth_error)" ;;
+		esac
+	done
+	key=$(json_str access_token "$body")
+	body=
+	[ -n "$key" ] || die "login approved, but the response had no key; run \"cashmere-api login\" again."
+	save_key
+	drop_state
+	vcode=$(printf 'Authorization: Bearer %s\n' "$key" |
+		curl -q -sS --max-time 30 -o /dev/null -w '%{http_code}' -H @- \
+			"$base/allowed-endpoints" 2>/dev/null) || :
+	case $vcode in
+	2??) echo "Checked the key against $base/allowed-endpoints: works." ;;
+	*) echo "Checked the key against $base/allowed-endpoints: HTTP ${vcode:-error}." ;;
+	esac
+	echo "Saved a $(scope_desc "$scope") Cashmere API key to $keyfile."
+	[ "$mcp" = 1 ] && register_mcp
+	return 0
+}
+
+if [ "${1:-}" = login ]; then
+	shift
+	wait=0 replace=0 mcp=0 scope=read
+	for a in "$@"; do
+		case $a in
+		--wait) wait=1 ;;
+		--write) scope='read write' ;;
+		--replace) replace=1 ;;
+		--mcp) mcp=1 ;;
+		*)
+			echo "usage: cashmere-api login [--write] [--replace] [--mcp]" >&2
+			echo "       cashmere-api login --wait [--mcp]" >&2
+			exit 2
+			;;
+		esac
+	done
+	if [ "$wait" = 1 ] && { [ "$scope" != read ] || [ "$replace" = 1 ]; }; then
+		die "--write and --replace go with the first step: cashmere-api login"
+	fi
+	umask 077
+	set_cfgdir
+	site=${base%/}
+	site=${site%/api/v2}
+	keyfile="$cfgdir/api-key"
+	# Replace the key file requests actually read (same order as below), so
+	# a new key is never shadowed by an older one.
+	for f in "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/cashmere/api-key" \
+		"${APPDATA:-/nonexistent}/cashmere/api-key"; do
+		if [ -s "$f" ]; then
+			keyfile=$f
+			break
+		fi
+	done
+	state="$cfgdir/login-pending"
+	mkdir -p "$cfgdir"
+	env_key_note
+	if [ "$wait" = 1 ]; then
+		login_wait
+	else
+		login_start
+	fi
+	exit 0
+fi
 
 case "${1:-}" in
 GET | POST | PUT | PATCH | DELETE)
@@ -24,7 +332,11 @@ GET | POST | PUT | PATCH | DELETE)
 esac
 
 if [ $# -lt 1 ]; then
-	echo "usage: cashmere-api [METHOD] PATH [curl args...]" >&2
+	cat >&2 <<EOF
+usage: cashmere-api [METHOD] PATH [curl args...]
+       cashmere-api login [--write] [--replace] [--mcp]
+       cashmere-api login --wait [--mcp]
+EOF
 	exit 2
 fi
 path=$1
@@ -41,10 +353,11 @@ if [ -z "$key" ]; then
 	done
 fi
 if [ -z "$key" ]; then
-	keyfile="${XDG_CONFIG_HOME:-$HOME/.config}/cashmere/api-key"
-	[ -n "${APPDATA:-}" ] && keyfile="$APPDATA/cashmere/api-key"
+	set_cfgdir
+	keyfile="$cfgdir/api-key"
 	cat >&2 <<EOF
 cashmere-api: no Cashmere API key found.
+Quickest way to get one: run "cashmere-api login" and approve in the browser.
 A key connects this agent to your Cashmere organization. It reads only
 content your organization has licensed, metered against its credits.
   New to Cashmere? Sign up at https://cashmere.io/accounts/signup
