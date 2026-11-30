@@ -1,7 +1,7 @@
 {
   "name": "cashmere",
   "displayName": "Cashmere",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Build on licensed premium content through the Cashmere API and MCP server, manage a publisher's catalog, and report on its usage and revenue.",
   "author": { "name": "Cashmere", "url": "https://cashmere.io" },
   "homepage": "https://cashmere.io/docs/guides/agent-setup",
